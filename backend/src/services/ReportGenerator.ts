@@ -1,0 +1,134 @@
+import PDFDocument from 'pdfkit';
+import { Timestamp } from 'firebase-admin/firestore';
+import { getFirestoreDb } from '../config/firebase';
+import { FirestoreService } from './FirestoreService';
+import { GeminiService } from './GeminiService';
+import { ImpactMetrics, NeedCategory, Task } from '../models';
+
+export class ReportGenerator {
+  private firestore: FirestoreService;
+  private gemini: GeminiService;
+
+  constructor(firestore: FirestoreService, gemini: GeminiService) {
+    this.firestore = firestore;
+    this.gemini = gemini;
+  }
+
+  async generateMonthlyReport(coordinatorId: string, year: number, month: number): Promise<Buffer> {
+    const metrics = await this.aggregateMetrics(year, month);
+
+    let narrative: string | null = null;
+    try {
+      narrative = await this.gemini.generateImpactNarrative(metrics);
+    } catch (err) {
+      console.error('Failed to generate AI narrative, producing raw metrics report:', err);
+      await this.firestore.createNotification({
+        recipientId: coordinatorId,
+        type: 'report_partial',
+        message: `Monthly impact report for ${year}-${String(month).padStart(2, '0')} was generated without AI narrative due to a service error.`,
+        read: false,
+      });
+    }
+
+    return this.buildPdf(metrics, narrative);
+  }
+
+  private async aggregateMetrics(year: number, month: number): Promise<ImpactMetrics> {
+    const startDate = new Date(year, month - 1, 1);
+    const endDate = new Date(year, month, 0, 23, 59, 59);
+    const db = getFirestoreDb();
+
+    const snapshot = await db.collection('tasks')
+      .where('status', 'in', ['Completed', 'Verified'])
+      .where('completedAt', '>=', Timestamp.fromDate(startDate))
+      .where('completedAt', '<=', Timestamp.fromDate(endDate))
+      .get();
+
+    let totalBeneficiaries = 0;
+    let totalVolunteerHours = 0;
+    const categoryBreakdown: Record<string, number> = {};
+
+    for (const doc of snapshot.docs) {
+      const task = doc.data() as Task;
+      totalBeneficiaries += task.beneficiaryCount || 0;
+      totalVolunteerHours += task.volunteerHours || 0;
+
+      const need = await this.firestore.getNeed(task.needId);
+      if (need) {
+        categoryBreakdown[need.category] = (categoryBreakdown[need.category] || 0) + 1;
+      }
+    }
+
+    return {
+      year,
+      month,
+      totalBeneficiaries,
+      totalTasksCompleted: snapshot.size,
+      totalVolunteerHours,
+      categoryBreakdown: categoryBreakdown as Record<NeedCategory, number>,
+    };
+  }
+
+  private buildPdf(metrics: ImpactMetrics, narrative: string | null): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const doc = new PDFDocument({ margin: 50 });
+      const chunks: Buffer[] = [];
+
+      doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      const monthName = new Date(metrics.year, metrics.month - 1).toLocaleString('default', { month: 'long' });
+
+      doc.fontSize(24).fillColor('#1A56DB').text('ResourceIQ', { align: 'center' });
+      doc.fontSize(16).fillColor('#333').text(`Monthly Impact Report — ${monthName} ${metrics.year}`, { align: 'center' });
+      doc.moveDown(0.5);
+      doc.moveTo(50, doc.y).lineTo(545, doc.y).strokeColor('#1A56DB').stroke();
+      doc.moveDown(1);
+
+      doc.fontSize(14).fillColor('#1A56DB').text('Key Metrics', { underline: true });
+      doc.moveDown(0.5);
+      doc.fontSize(12).fillColor('#333');
+
+      const metricRows: [string, string][] = [
+        ['People Helped', metrics.totalBeneficiaries.toLocaleString()],
+        ['Tasks Completed', metrics.totalTasksCompleted.toLocaleString()],
+        ['Volunteer Hours', `${metrics.totalVolunteerHours.toFixed(1)} hours`],
+      ];
+
+      metricRows.forEach(([label, value]) => {
+        doc.text(`${label}: `, { continued: true }).fillColor('#057A55').text(value).fillColor('#333');
+      });
+
+      doc.moveDown(1);
+      doc.fontSize(14).fillColor('#1A56DB').text('Tasks by Category', { underline: true });
+      doc.moveDown(0.5);
+      doc.fontSize(12).fillColor('#333');
+
+      const categories = Object.entries(metrics.categoryBreakdown).filter(([, count]) => count > 0);
+      if (categories.length > 0) {
+        categories.forEach(([category, count]) => {
+          doc.text(`• ${category}: ${count} task${count !== 1 ? 's' : ''}`);
+        });
+      } else {
+        doc.text('No tasks completed this month.');
+      }
+
+      doc.moveDown(1);
+
+      if (narrative) {
+        doc.fontSize(14).fillColor('#1A56DB').text('Impact Summary', { underline: true });
+        doc.moveDown(0.5);
+        doc.fontSize(11).fillColor('#333').text(narrative, { lineGap: 4 });
+      } else {
+        doc.fontSize(11).fillColor('#888').text('AI narrative unavailable for this report.');
+      }
+
+      doc.moveDown(2);
+      doc.fontSize(9).fillColor('#888')
+        .text(`Generated by ResourceIQ on ${new Date().toLocaleDateString()}`, { align: 'center' });
+
+      doc.end();
+    });
+  }
+}

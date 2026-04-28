@@ -1,0 +1,10 @@
+node_modules
+src
+__tests__
+.env
+.env.*
+*.test.ts
+*.spec.ts
+jest.config.ts
+.eslintrc.json
+README.md
